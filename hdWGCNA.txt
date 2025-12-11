@@ -1,0 +1,392 @@
+untar("scRNASeq.tar.gz", exdir = "scRNA_data")
+untar("RAW.tar", exdir = "RAW_data")
+
+list.files("scRNA_data", recursive = TRUE)
+list.files("RAW_data", recursive = TRUE)
+
+
+file.rename("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/count_matrix_barcodes.tsv",
+            "scRNA_data/Wu_etal_2021_BRCA_scRNASeq/barcodes.tsv")
+file.rename("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/count_matrix_genes.tsv",
+            "scRNA_data/Wu_etal_2021_BRCA_scRNASeq/genes.tsv")
+file.rename("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/count_matrix_sparse.mtx",
+            "scRNA_data/Wu_etal_2021_BRCA_scRNASeq/matrix.mtx")
+
+
+library(Matrix)
+library(Seurat)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+# Read the matrix
+mtx <- readMM("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/matrix.mtx")
+
+# Read the barcodes and genes
+barcodes <- readLines("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/barcodes.tsv")
+genes <- read.delim("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/genes.tsv", header = FALSE)
+
+metadata <- read.csv("scRNA_data/Wu_etal_2021_BRCA_scRNASeq/metadata.csv", row.names = 1)
+
+
+# Assign row and column names
+rownames(mtx) <- make.unique(genes$V1)  # V2 likely contains gene symbols
+colnames(mtx) <- barcodes
+
+
+# Create Seurat object
+seurat_obj <- CreateSeuratObject(counts = mtx)
+
+seurat_obj <- NormalizeData(seurat_obj)
+seurat_obj <- FindVariableFeatures(seurat_obj)
+seurat_obj <- ScaleData(seurat_obj)
+seurat_obj <- RunPCA(seurat_obj)
+seurat_obj <- FindNeighbors(seurat_obj)
+seurat_obj <- FindClusters(seurat_obj)
+seurat_obj <- RunUMAP(seurat_obj, dims = 1:10)
+DimPlot(seurat_obj)
+
+
+all(colnames(seurat_obj) %in% rownames(metadata))  
+seurat_obj <- AddMetaData(seurat_obj, metadata = metadata)
+
+
+cluster_markers <- FindAllMarkers(seurat_obj, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+
+
+VlnPlot(seurat_obj, features = "CD4")
+VlnPlot(seurat_obj, features = "RP11-10J5.1", sort = TRUE) + NoLegend()
+
+RidgePlot(seurat_object, features = "ENSG00000152683") + NoLegend()
+
+
+if (!("ENSG00000152683" %in% rownames(seurat_object))) {
+  stop("ENSG00000152683 not found in the dataset.")
+}
+
+FeaturePlot(seurat_object, features = "ENSG00000152683", reduction = "tsne", cols = c("lightgrey", "blue"))
+
+
+# Set the cell identities to the cell_type column
+seurat_obj <- SetIdent(seurat_obj, value = seurat_obj@meta.data$celltype_major)
+
+# Visualize the t-SNE plot with annotated cluster names
+DimPlot(seurat_obj, raster=FALSE, reduction = "umap", label = TRUE, pt.size = 0.5) + NoLegend()
+
+# Additionally, draw t-SNE plot for MAGI2-AS3 expression with cluster names
+FeaturePlot(seurat_obj,raster=FALSE, features = "PTPRC", reduction = "umap", label = TRUE, cols = c("lightgrey", "blue")) + NoLegend()
+
+
+######### Single cell DEGs ########
+
+table(seurat_obj$celltype_major)  # or adjust based on the actual metadata column name
+Idents(seurat_obj) <- "celltype_major"
+
+all_celltypes <- setdiff(unique(seurat_obj$celltype_major), "Normal Epithelial")
+
+de_results <- list()
+
+for (ctype in all_celltypes) {
+  de_results[[ctype]] <- FindMarkers(seurat_obj,
+                                     ident.1 = ctype,
+                                     ident.2 = "Normal Epithelial",
+                                     logfc.threshold = 1,
+                                     test.use = "wilcox")
+}
+
+
+# Extract top 10 DE genes per cell type
+top_genes <- unique(unlist(lapply(de_results, function(res) {
+  head(rownames(res[order(res$p_val_adj), ]), 50)
+})))
+
+subset_cells <- WhichCells(seurat_obj, idents = c("Normal Epithelial", names(de_results)))
+seurat_subset <- subset(seurat_obj, cells = subset_cells)
+
+
+seurat_subset <- ScaleData(seurat_subset, features = top_genes)
+
+DoHeatmap(seurat_subset, features = top_genes, group.by = "celltype_major") +
+  theme(axis.text.y = element_text(size = 6))
+
+
+
+# Generate the heatmap
+pdf("PCA.pdf", width=10, height=20)
+heatmap<- DoHeatmap(seurat_object, features = top_genes) + theme_minimal()
+dev.off()
+
+
+
+DoHeatmap(seurat_subset, features = top_genes, raster = TRUE) 
++ theme_minimal()
+
+
+############## module 15
+
+deg_genes <- readLines("DEGs.txt")
+
+deg_genes <- deg_genes[deg_genes %in% rownames(seurat_obj)]
+
+Idents(seurat_obj) <- "celltype_major"
+
+# Split gene list into chunks of ~40 genes
+chunks <- split(deg_genes, ceiling(seq_along(deg_genes) / 40))
+
+
+dotplots <- lapply(chunks, function(genes) {
+  DotPlot(seurat_obj, features = genes, group.by = "celltype_major") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    coord_flip() +
+    labs(x = "Genes", y = "Cell Type")
+})
+
+# Combine the 6 plots vertically (or adjust layout as desired)
+wrap_plots(dotplots, ncol = 1)
+
+avg_expr <- AverageExpression(seurat_obj, features = deg_genes, group.by = "celltype_major")
+write.csv(avg_expr$RNA, "DEG_M15.csv")
+
+
+RidgePlot(seurat_obj, features = top_genes, group.by = "celltype_major", ncol = 4)
+
+
+############ top 50 
+
+# Step 1: Read your gene list from a txt file (one gene per line)
+deg_genes <- readLines("DEGs.txt")
+
+
+# Check which are actually in the Seurat object
+valid_genes <- deg_genes[deg_genes %in% rownames(seurat_obj)]
+
+missing_genes <- setdiff(deg_genes, valid_genes)
+cat("⚠️", length(missing_genes), "genes not found in Seurat object. They will be skipped.\n")
+
+marker_subset <- FindAllMarkers(seurat_obj,
+                                only.pos = TRUE,
+                                features = valid_genes,
+                                logfc.threshold = 0.25,
+                                min.pct = 0.1,
+                                test.use = "wilcox")
+
+write.csv(marker_subset, "FindAllMarkers_M15.csv")
+
+# Step 4: Select top 10 markers per cell type based on avg_log2FC
+top_markers <- marker_subset %>%
+  group_by(cluster) %>%
+  arrange(desc(avg_log2FC)) %>%  # Using average log fold change as a proxy for expression
+  slice_head(n = 10) %>%
+  ungroup()
+
+# Scale only the selected genes
+seurat_obj1 <- ScaleData(seurat_obj, features = top_markers$gene, verbose = FALSE)
+
+# Step 5: Unique gene list for plotting
+top_genes <- unique(top_markers$gene)
+
+ DotPlot(seurat_obj, features = top_genes, group.by = "celltype_major")
+ 
+ 
+ # Generate the heatmap
+ pdf("PCA.pdf", width=10, height=20)
+ # Create the heatmap and assign to a variable
+DoHeatmap(seurat_obj, features = top_genes, group.by = "celltype_major") +
+   theme_minimal(base_size = 10) +
+   theme(axis.text.y = element_text(size = 6),
+         axis.text.x = element_text(angle = 45, hjust = 1)) +
+   scale_fill_viridis_c(option = "C")
+ 
+heatmap<- DoHeatmap(seurat_object, features = top_genes) + theme_minimal()
+dev.off()
+
+
+if (!require("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+BiocManager::install("org.Hs.eg.db")
+
+install.packages("BiocManager", repos = "https://cloud.r-project.org")
+
+  install.packages("tidyverse")
+install.packages("GO.db", type="source",dependencies = TRUE)
+install.packages("pkgload")
+
+BiocManager::install("harmony")
+# install BiocManager
+install.packages("BiocManager")
+
+# install additional packages:
+BiocManager::install(c("WGCNA", "igraph", "devtools", "GeneOverlap", "ggrepel", "UCell"))
+devtools::install_github("NightingaleHealth/ggforestplot")
+
+install.packages("harmony", version='1.0.1')
+
+# install Seurat v5 
+install.packages("Seurat")
+
+packageurl <- "https://cran.r-project.org/src/contrib/Archive/rlang/rlang_1.1.1.tar.gz"
+install.packages(packageurl)
+
+# alternatively, install Seurat v4
+install.packages("Seurat", repos = c("https://satijalab.r-universe.dev', 'https://cloud.r-project.org"))
+
+devtools::install_github('smorabit/hdWGCNA', ref='dev')
+
+install.packages("rhdf5")
+remotes::install_github("smorabit/hdWGCNA")
+
+BiocManager::install("GO.db", INSTALL_opts="--no-test-load")
+
+options(timeout = 100000)
+install.packages("tester") # has to be installed manually
+download.file("https://github.com/smorabit/hdWGCNA/archive/refs/heads/dev.tar.gz", destfile = "hdWGCNA-dev.tar.gz")
+install.packages("hdWGCNA-dev.tar.gz", repos = NULL, type = "source")
+
+remotes::install_github("satijalab/seurat", quiet = TRUE)
+
+install.packages("remotes")
+remotes::install_github("sjessa/cytokit")
+
+devtools::install_github("sjessa/cytokit", build_vignettes = TRUE)
+devtools::install_github("fungenomics/cytobox", build_vignettes = TRUE)
+
+devtools::install_github("immunogenomics/harmony@v1.0.1", build_vignettes=TRUE)
+
+install.packages("harmony", version = "1.0.1", type = "source")
+
+install.packages("C:/Users/re.admin/Downloads/harmony_1.0.1.tar.gz", repos = NULL, type = "source", verbose = TRUE)
+
+install.packages("https://cran.r-project.org/src/contrib/Archive/harmony/harmony_1.0.1.tar.gz", repos = NULL, type = "source")
+
+install.packages("remotes")
+remotes::install_github("smorabit/hdWGCNA")
+
+devtools::install_github("NightingaleHealth/ggforestplot")
+
+install.packages("forcats")
+###############################
+
+library(Seurat)
+library(shiny)
+library(DT)
+library(tidyverse)
+library(ggplot2)
+
+library(cowplot)
+library(patchwork)
+library(WGCNA)
+library(hdWGCNA)
+library(harmony)
+library(UCell)
+library(dplyr)
+library(hdf5r)
+library(rhdf5)
+setwd("C:/Users/re.admin/Desktop/r") 
+getwd()
+dir()
+
+# Load the H5 file (replace with your file path)
+data <- Read10X_h5("C:/Users/re.admin/Desktop/r/CRC.h5")
+# Create a Seurat object from the data
+seurat_object <- CreateSeuratObject(counts = data)
+
+remove(cell)
+
+# Save the Seurat object as an RDS file
+saveRDS(seurat_object, file = "output_seurat_object.rds")
+
+# OR
+
+# Replace 'path_to_your_file.rds' with the actual path to your RDS file
+sc_data <- readRDS("C:/Users/re.admin/Desktop/r/output_seurat_object.rds")
+
+class(sc_data)
+
+# Normalizing the data
+sc_data <- NormalizeData(sc_data)
+
+# Finding variable features
+seurat_object <- FindVariableFeatures(seurat_object)
+
+# Scaling the data
+seurat_object <- ScaleData(seurat_object)
+
+seurat_object <- RunPCA(seurat_object)
+
+
+seurat_object <- FindNeighbors(seurat_object, dims = 1:10)
+seurat_object <- FindClusters(seurat_object, resolution = 0.5)
+
+
+seurat_object <- RunUMAP(seurat_object, dims = 1:10)
+# Alternatively, you can use t-SNE
+seurat_object <- RunTSNE(seurat_object, dims = 1:10)
+
+DimPlot(seurat_object, reduction = "umap")
+# Alternatively, for t-SNE
+DimPlot(seurat_object, reduction = "tsne")
+
+cluster_markers <- FindAllMarkers(seurat_object, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+
+
+VlnPlot(seurat_object, features = "ENSG00000152683")
+VlnPlot(seurat_object, features = "ENSG00000152683", sort = TRUE) + NoLegend()
+
+RidgePlot(seurat_object, features = "ENSG00000152683") + NoLegend()
+
+
+if (!("ENSG00000152683" %in% rownames(seurat_object))) {
+  stop("ENSG00000152683 not found in the dataset.")
+}
+
+FeaturePlot(seurat_object, features = "ENSG00000152683", reduction = "tsne", cols = c("lightgrey", "blue"))
+
+
+# Set the cell identities to the cell_type column
+seurat_object <- SetIdent(seurat_object, value = seurat_object@meta.data$cell_type)
+
+# Visualize the t-SNE plot with annotated cluster names
+DimPlot(seurat_object, reduction = "tsne", label = TRUE, pt.size = 0.5) + NoLegend()
+
+# Additionally, draw t-SNE plot for MAGI2-AS3 expression with cluster names
+FeaturePlot(seurat_object,raster=FALSE, features = "ENSG00000234456", reduction = "tsne", label = TRUE, cols = c("lightgrey", "blue")) + NoLegend()
+
+
+######### Single cell DEGs ########
+
+# Set the cell identities to the cell_type column (if available)
+if ("cell_type" %in% colnames(seurat_object@meta.data)) {
+  seurat_object <- SetIdent(seurat_object, value = seurat_object@meta.data$cell_type)
+}
+
+# Identify DEGs for each cell type (comparing each cluster against all others)
+cell_types <- unique(seurat_object@meta.data$cell_type)
+degs_list <- list()
+
+for (cell_type in cell_types) {
+  markers <- FindMarkers(seurat_object, ident.1 = cell_type, min.pct = 0.25)
+  markers$gene <- rownames(markers)
+  markers$cell_type <- cell_type
+  degs_list[[cell_type]] <- markers
+}
+
+# Combine all DEGs into a single data frame
+all_degs <- bind_rows(degs_list)
+
+# Select top 100 DEGs based on adjusted p-values
+top_degs <- all_degs %>%
+  group_by(cell_type) %>%
+  top_n(n = 10, wt = -p_val_adj)
+
+# Ensure unique genes
+top_genes <- unique(top_degs$gene)
+
+# Generate the heatmap
+pdf("PCA.pdf", width=10, height=20)
+heatmap<- DoHeatmap(seurat_object, features = top_genes) + theme_minimal()
+dev.off()
+
+DoHeatmap(seurat_object, features = top_genes, raster = TRUE) 
++ theme_minimal()
+
+ggsave("heatmap.jpeg", plot = heatmap, 
+       device = "jpeg", width = 3000, height = 2000, units = "px", dpi= 150)
